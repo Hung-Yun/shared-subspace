@@ -1,18 +1,18 @@
 # Run the example
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run this command from the repository root:
+Clone this repository and install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run this command from the repository root:
 
 ```bash
 uv run python example_analysis.py
 ```
 
-The command prepares the Python environment and runs the analyses on two supplied anonymized sessions. Numerical results appear in the terminal, and seven PDF figures are saved in `examples/results/` and opened in the default PDF viewer when available. No separate environment activation or access to the restricted study data is needed. The first run includes dependency downloads; subsequent runs reuse the environment.
+The command prepares the Python environment and runs the example analyses on two supplied anonymized sessions from one participant: Pursuit and Rotations. Numerical results appear in the terminal, and seven PDF figures are saved in `examples/results/` and opened in the default PDF viewer when available. No separate environment activation or access to the restricted study data is needed. The first run includes dependency downloads; subsequent runs reuse the environment.
 
-The example covers task decoding (Fig. 2I), factor analysis (Fig. 3B/F), regional comparisons (Fig. 4), principal angles and subspace distance (Fig. 5), proportional variance explained (Fig. 6C), paired firing rates (Fig. S6C), and dimensionality estimates (Fig. S7). Shuffle, shift-control, and dimensionality results are supplied as saved numerical arrays. Expected values and data fields are listed in [examples/README.md](examples/README.md).
+The example demonstrates task decoding (Fig. 2I), factor analysis (Fig. 3B/F), regional comparisons (Fig. 4A–B, D, F), principal angles and subspace distance (Fig. 5), proportional variance explained (Fig. 6C), paired firing rates (Fig. S6C), and dimensionality estimates (Fig. S7). Shuffle, shift-control, and dimensionality results are supplied as saved numerical arrays. Expected values and data fields are listed in [examples/README.md](examples/README.md).
 
 # System requirements
 
-Python 3.13 is selected by `.python-version`. Dependencies are defined in [pyproject.toml](pyproject.toml), with resolved versions recorded in [uv.lock](uv.lock). [requirements.txt](requirements.txt) is generated from that lock for computation-script exports. No GPU or other specialized hardware is required. The example has been tested with Python 3.13.11 on macOS 15.7.7 (arm64); other operating systems have not been verified.
+Python 3.13 is selected by `.python-version`. Dependencies are defined in [pyproject.toml](pyproject.toml), with resolved versions recorded in [uv.lock](uv.lock). [requirements.txt](requirements.txt) contains the dependency list exported from that lock. No GPU or other specialized hardware is required. The example has been tested with Python 3.13.11 on macOS 15.7.7 (arm64); other operating systems have not been verified.
 
 # Optional notebook
 
@@ -22,11 +22,13 @@ To view the same analyses with inline figures, run this command from the reposit
 uv run --extra notebook jupyter lab examples/reviewer_example.ipynb
 ```
 
-Open [reviewer_example.ipynb](examples/reviewer_example.ipynb), select the Python 3 kernel, and run all cells. Its working directory should be `examples/`.
+Open [reviewer_example.ipynb](examples/reviewer_example.ipynb), select the project's **Python 3 (ipykernel)** kernel, and run all cells. The notebook's working directory should be `examples/`.
 
-# Shared-subspace analyses (require full study data)
+# Rerunning all analyses
 
-The six analysis files contain interactive `#%%` cells organized by figure panels. Run interactive cells with the repository root as the working directory. These full-study scripts require the original study data, which are separate from the supplied example sessions.
+Reproducing all analyses in the shared-subspace article (Lu et al.) requires the **full study data**, which are not included in this repository. To request access, contact [Dr. Jay Hennig](mailto:jay.hennig@bcm.edu).
+
+The six analysis files contain interactive `#%%` cells organized by figure panels. With the full study data available, check the paths in [data_loader.py](data_loader.py) and the relevant scripts, then run their cells in order with the repository root as the working directory. Some panels also load saved models and intermediate results.
 
 | File | Analyses |
 | --- | --- |
@@ -48,17 +50,19 @@ The six analysis files contain interactive `#%%` cells organized by figure panel
 - `scripts/subspace_alignment.py` contains calculations of principal angles, geodesic distances, and variance explained.
 - `scripts/shift_controls.py` contains regional shift controls with fixed-rank FA fitting.
 - `scripts/subspace_simulation/` contains scripts for generating activity, simulating subspace alignment, and validating results. See the [simulation workflow](scripts/subspace_simulation/README.md).
-- `scripts/sensory_inputs/` contains scripts for synchronizing and stitching videos, extracting full-frame optical-flow motion energy, and calculating acoustic RMS in neural time bins. These measurements feed `sensory_inputs.py` for Fig S12–S13. See the [workflow guide](scripts/sensory_inputs/README.md) for commands and environment requirements, and the [processing record](scripts/sensory_inputs/process_record.md) for processing choices and retained outputs.
+- `scripts/sensory_inputs/` contains batch scripts for video synchronization, full-frame optical-flow motion extraction, and acoustic RMS calculation in neural time bins. Synchronization requires the separate study-specific `video-sync` checkout. These measurements feed `sensory_inputs.py` for Fig. S12–S13. See the [workflow guide](scripts/sensory_inputs/README.md) for commands and environment requirements, and the [processing record](scripts/sensory_inputs/process_record.md) for the original processing choices and outputs.
 
 # Figure index
+
+The index lists the analysis panels generated by the scripts.
 
 ## Script → figures
 
 | Script | Figures plotted |
 | --- | --- |
 | [main_analysis.py](main_analysis.py) | Fig 2D–F + Fig S4; Fig 3B; Fig 3C–E; Fig 3F; Fig 3G; Fig S1; Fig S2; Fig S6; Fig S7; Fig S10 |
-| [subspace_comparison.py](subspace_comparison.py) | Fig 5; Fig 6; Fig S11; Fig S14 |
-| [regions.py](regions.py) | Fig 4; Fig S9D |
+| [subspace_comparison.py](subspace_comparison.py) | Fig 5A–C; Fig 6B–C; Fig S11; Fig S14 |
+| [regions.py](regions.py) | Fig 4A–B, D–F; Fig S9D |
 | [decode.py](decode.py) | Fig 2G; Fig 2I; Fig 3H |
 | [tuning.py](tuning.py) | Fig 2H; Fig 2J; Fig S5; Fig S8 |
 | [sensory_inputs.py](sensory_inputs.py) | Fig S12; Fig S13 |
@@ -77,9 +81,9 @@ The six analysis files contain interactive `#%%` cells organized by figure panel
 | Fig 3F | [main_analysis.py](main_analysis.py) |
 | Fig 3G | [main_analysis.py](main_analysis.py) |
 | Fig 3H | [decode.py](decode.py) |
-| Fig 4 | [regions.py](regions.py) |
-| Fig 5 | [subspace_comparison.py](subspace_comparison.py) |
-| Fig 6 | [subspace_comparison.py](subspace_comparison.py) |
+| Fig 4A–B, D–F | [regions.py](regions.py) |
+| Fig 5A–C | [subspace_comparison.py](subspace_comparison.py) |
+| Fig 6B–C | [subspace_comparison.py](subspace_comparison.py) |
 | Fig S1 | [main_analysis.py](main_analysis.py) |
 | Fig S2 | [main_analysis.py](main_analysis.py) |
 | Fig S4 | [main_analysis.py](main_analysis.py) |
@@ -96,5 +100,4 @@ The six analysis files contain interactive `#%%` cells organized by figure panel
 
 # License
 
-The custom code and its documentation are licensed under the [MIT License](LICENSE). Third-party components and dependencies retain their original licenses.
-Research data are not covered by this software license; access to the restricted study data requires permission from the corresponding author.
+The custom code and its documentation are licensed under the [MIT License](LICENSE). Third-party components and dependencies retain their original licenses. Research data are not covered by this software license; access to the restricted study data requires permission from the corresponding author.
