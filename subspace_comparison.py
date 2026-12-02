@@ -73,7 +73,7 @@ def plot_principal_angle(result, ax, color, linewidth=.8):
     indices = np.arange(len(ang))
     ax.scatter(indices, ang, c=color, s=5, lw=linewidth)
     ax.plot(indices, ang, c=color, lw=linewidth, label='Data')
-    for metric, label, linestyle in ((rand, 'Random', '-'), (shuffled, 'Shuffled', '--')):
+    for metric, label, linestyle in ((rand, 'Random', '-'), (shuffled, 'Lower-bound', '--')):
         if len(metric):
             mean, std = np.mean(metric, axis=0), np.std(metric, axis=0)
             ax.scatter(indices, mean, ec='gray', fc='none', s=5, lw=linewidth)
@@ -125,7 +125,7 @@ save_dir = FIG6_PLOT_DIR
 tables, anovas, ttests = [], [], []
 results, df_pairs = load_results(FIG6_BUNDLE)
 
-fig_set(font_size=8, linewidth=LW)
+fig_set(font_size=10, linewidth=LW)
 fig, axes = plt.subplots(int(np.ceil(len(df_pairs)/6)), 6, figsize=(6, 6),
                             sharey=True, squeeze=False, dpi=300)
 for ax, row in zip(axes.flat, df_pairs.itertuples()):
@@ -163,20 +163,167 @@ if len(df_pairs) > example_index:
     finish_plot(filename=f'prinAng_example_{example_index}', save_dir=save_dir, savefig=SAVEFIG, show=SHOW)
 
 #%% Geodesic distance (Fig 5C and Fig S11, compare and sup-geodist)
+def fit_geodesic_lme(table, alignment=False):
+    """Shared REML fit for Fig. 5 distances and Fig. 6 variance fractions.
+
+    Alignment input is already long-format, with two task sides per pair.
+    Fractions are fitted on a percentage scale and exported in original units.
+    All optimizers fit the same specified model; no random effects are dropped.
+    """
+    import warnings
+    import statsmodels.formula.api as smf
+    from statsmodels.regression.mixed_linear_model import MixedLMParams
+    ids = ['key', 'pair_id', 'patient', 'task_pair', 'session_1', 'session_2']
+    if alignment:
+        long = table.copy()
+        condition, response, scale = 'alignment', 'var_exp', 100.
+        row_ids = ['key', 'session', condition]
+        long['session'] = pd.Categorical(long['session'], categories=['vA', 'vB'])
+        levels = ['less', 'more', 'top']
+        formula = 'var_exp ~ C(alignment) * C(session) * C(task_pair)'
+        # Alignment-specific patient/shared-session effects and pair-by-side intercepts.
+        components = {'patient_condition': '0 + C(alignment)', 'pair_side': '0 + C(pair_side)'}
+    else:
+        long = table.melt(id_vars=ids, value_vars=['data', 'shuf', 'rand'],
+                          var_name='type', value_name='geodist')
+        condition, response, scale = 'type', 'geodist', 1.
+        row_ids, levels = ['key', condition], ['data', 'shuf', 'rand']
+        formula = 'geodist ~ C(type) * C(task_pair)'
+        components = {'pair': '0 + C(key)', 'patient_condition': '0 + C(type)'}
+    if (long[ids + [condition]].isna().any().any() or long[ids].eq('').any().any()
+            or long.duplicated(row_ids).any() or not np.isfinite(long[response]).all()):
+        raise ValueError('LME requires complete IDs, unique observations, and finite responses.')
+    long[condition] = pd.Categorical(long[condition], categories=levels)
+    long['task_pair'] = pd.Categorical(long.task_pair, categories=list(table.task_pair.unique())
+                                       if alignment else TASK_PAIRS)
+    frame = long.copy()
+    frame[response] *= scale
+    frame['pair_side'] = frame.key + ':' + frame['session'].astype(str) if alignment else frame.key
+    sessions = sorted(set(frame.session_1) | set(frame.session_2))
+    members = []
+    for index, session in enumerate(sessions):
+        column = f'session_member_{index}'
+        frame[column] = (frame.session_1.eq(session) | frame.session_2.eq(session)).astype(float)
+        members.append(f'{column}:C(alignment)' if alignment else column)
+    components['session'] = '0 + ' + ' + '.join(members)
+    model = smf.mixedlm(formula, data=frame, groups='patient',
+                        re_formula='0' if alignment else '1', vc_formula=components, missing='raise')
+    if np.linalg.matrix_rank(model.exog) != model.k_fe:
+        raise ValueError('LME fixed effects are not identifiable.')
+    candidates, attempts = [], []
+    for start in ([None, 1e-4, 1e-8] if alignment else [None]):
+        for method in (['lbfgs', 'powell', 'nm'] if alignment else ['lbfgs']):
+            try:
+                initial = None
+                if start is not None:
+                    values = np.ones(model.k_vc)
+                    values[model.exog_vc.names.index('session')] = start
+                    initial = MixedLMParams.from_components(
+                        fe_params=np.zeros(model.k_fe), cov_re=np.eye(model.k_re), vcomp=values)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always')
+                    result = model.fit(start_params=initial, reml=True, method=method,
+                                       maxiter=5000, disp=False)
+                messages = list(dict.fromkeys(str(w.message) for w in caught))
+                covariance = result.cov_params().iloc[:model.k_fe, :model.k_fe].to_numpy()
+                valid = bool(result.converged and np.isfinite(covariance).all()
+                             and np.linalg.eigvalsh(covariance).min() > 0
+                             and not any('Hessian' in message for message in messages))
+                attempts.append(dict(method=method, start=start, valid=valid,
+                                     log_likelihood=float(result.llf), warnings=messages))
+                if valid:
+                    candidates.append((result, method, messages))
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                attempts.append(dict(method=method, start=start, valid=False, error=str(exc)))
+    if not candidates:
+        raise RuntimeError(f'LME failed numerical checks: {attempts}')
+    fitted, method, messages = max(candidates, key=lambda candidate: candidate[0].llf)
+    fitted.response_scale = scale
+    diagnostics = dict(
+        converged=True, positive_fixed_covariance=True, n_model_pairs=long.key.nunique(),
+        n_model_patients=long.patient.nunique(), n_model_sessions=len(sessions),
+        n_model_observations=len(long), log_likelihood=float(fitted.llf),
+        method=f'REML / {method.upper()}', formula=formula, response_scale=scale,
+        warnings=json.dumps(messages), optimizer_attempts=json.dumps(attempts),
+        variance_residual=float(fitted.scale) / scale**2,
+        **{f'variance_{name}': float(value) / scale**2
+           for name, value in zip(model.exog_vc.names, fitted.vcomp)})
+    if not alignment:
+        diagnostics['variance_patient'] = float(fitted.cov_re.iloc[0, 0])
+    for message in messages:
+        warnings.warn(f'LME: {message}', RuntimeWarning)
+    return fitted, long, diagnostics
+
+
+def geodesic_lme_tests(fitted, task_pair, alignment=False):
+    """Task-pair-specific Wald chi-square and two-sided model contrasts.
+
+    Fig. 5 uses Bonferroni; Fig. 6 averages the two task sides equally and uses
+    BH-FDR across three alignment contrasts. Intervals are pointwise 95% Wald.
+    """
+    from patsy import build_design_matrices
+    from statsmodels.stats.multitest import multipletests
+    condition = 'alignment' if alignment else 'type'
+    levels = ['less', 'more', 'top'] if alignment else ['data', 'rand', 'shuf']
+    grid = pd.DataFrame([{condition: level, 'task_pair': task_pair, 'session': side}
+                         for level in levels for side in (['vA', 'vB'] if alignment else ['vA'])])
+    design = np.asarray(build_design_matrices([fitted.model.data.design_info], grid)[0])
+    means = np.vstack([design[grid[condition].eq(level)].mean(axis=0) for level in levels])
+    contrasts = np.vstack([means[0] - means[1], means[0] - means[2], means[1] - means[2]])
+    joint = np.zeros((2, len(fitted.params)))
+    joint[:, :fitted.model.k_fe] = contrasts[:2]
+    omnibus = fitted.wald_test(joint, use_f=False, scalar=True)
+    stat = dict(test='Wald chi-square', chi2=float(omnibus.statistic),
+                df=2, **{'p-unc': float(omnibus.pvalue)})
+    tests = fitted.t_test(contrasts, use_t=False)
+    scale = fitted.response_scale
+    interval = tests.conf_int(alpha=.05) / scale
+    pairwise = pd.DataFrame(dict(
+        A=[levels[0], levels[0], levels[1]], B=[levels[1], levels[2], levels[2]],
+        difference=np.asarray(tests.effect).ravel() / scale,
+        SE=np.asarray(tests.sd).ravel() / scale, z=np.asarray(tests.tvalue).ravel(),
+        ci95_low=interval[:, 0], ci95_high=interval[:, 1], ci_adjustment='none',
+        **{'p-unc': np.asarray(tests.pvalue).ravel()}))
+    adjustment = 'fdr_bh' if alignment else 'bonf'
+    pairwise['p-corr'] = multipletests(pairwise['p-unc'], method=adjustment)[1]
+    pairwise['p-adjust'] = adjustment
+    pairwise['test'], pairwise['alternative'] = 'Wald z', 'two-sided'
+    if alignment:
+        pairwise['Contrast'] = 'alignment'
+    return stat, pairwise
+
+
+# Reset within the cell so interactive reruns cannot duplicate results.
+tables, lme_frames, lme_stats, lme_contrasts, lme_logs, lme_coefficients = [], [], [], [], [], []
+lme_models = {}
 for style in ('more', 'less', 'full'):
     table = geodesic_summary(results, df_pairs, style, gd_shuffle)
+    table = table.merge(df_pairs[['key', 'session_1', 'session_2']], on='key',
+                        validate='one_to_one')
     tables.append(table)
+    fitted, long, diagnostics = fit_geodesic_lme(table)
+    lme_models[style] = fitted
+    lme_frames.append(long[['key', 'pair_id', 'patient', 'task_pair', 'session_1',
+                            'session_2', 'type', 'geodist']].assign(
+                                style=style, shuffle_source=gd_shuffle))
+    lme_logs.append(dict(diagnostics, style=style, shuffle_source=gd_shuffle))
+    fixed_interval = fitted.conf_int().loc[fitted.fe_params.index]
+    lme_coefficients.append(pd.DataFrame(dict(
+        term=fitted.fe_params.index, coefficient=fitted.fe_params.to_numpy(),
+        SE=fitted.bse_fe.to_numpy(), z=fitted.tvalues.loc[fitted.fe_params.index].to_numpy(),
+        p_value=fitted.pvalues.loc[fitted.fe_params.index].to_numpy(),
+        ci95_low=fixed_interval.iloc[:, 0].to_numpy(), ci95_high=fixed_interval.iloc[:, 1].to_numpy(),
+        style=style, shuffle_source=gd_shuffle)))
     for task_pair in TASK_PAIRS:
         subset = table.loc[table.task_pair == task_pair]
         if subset.empty:
             continue
-        long = subset.melt(id_vars=['key', 'task_pair'], value_vars=['shuf', 'data', 'rand'],
-                            var_name='type', value_name='geodist')
-        stat = pg.anova(data=long, dv='geodist', between='type').iloc[0]
-        anovas.append(dict(stat, task_pair=task_pair, style=style, shuffle_source=gd_shuffle))
-        if stat['p-unc'] < .05:
-            test = pg.pairwise_tests(dv='geodist', between='type', data=long, padjust='bonf')
-            ttests.append(test.assign(task_pair=task_pair, style=style, shuffle_source=gd_shuffle))
+        stat, contrasts = geodesic_lme_tests(fitted, task_pair)
+        metadata = dict(task_pair=task_pair, style=style, shuffle_source=gd_shuffle,
+                        n_pairs=len(subset), n_patients=subset.patient.nunique(),
+                        n_model_pairs=len(table), n_model_patients=table.patient.nunique())
+        lme_stats.append(dict(stat, **metadata))
+        lme_contrasts.append(contrasts.assign(**metadata))
         fig, ax = plt.subplots(figsize=(2, 2.5), dpi=300)
         name = f'geodist_perTaskPair_{style}_{task_pair}_{gd_shuffle}'
         for row in subset.itertuples():
@@ -184,18 +331,24 @@ for style in ('more', 'less', 'full'):
             ax.plot([0, 1, 2], [row.shuf, row.data, row.rand], c=color, marker='o', markersize=3)
             ax.errorbar(0, row.shuf, yerr=row.shuf_std, c=color, capsize=3)
             ax.errorbar(2, row.rand, yerr=row.rand_std, c=color, capsize=3)
-        ax.set(xticks=[0, 1, 2], xticklabels=['Shuffle', 'Data', 'Random'], xlim=(-.5, 2.5),
+        ax.set(xticks=[0, 1, 2], xticklabels=['Lower\nbound', 'Data', 'Random'], xlim=(-.5, 2.5),
                 yticks=np.linspace(0, 180, 5), ylabel='Subspace distance (deg)',
-                title=f'{task_pair}, p={stat["p-unc"]:.2e}')
+                title=f'{task_pair}, LME p={stat["p-unc"]:.2e}')
         finish_plot(filename=name, save_dir=save_dir, savefig=SAVEFIG, show=SHOW)
 
 ## Stats
 summary = pd.concat(tables, ignore_index=True)
-anova = pd.DataFrame(anovas)
-pairwise = pd.concat(ttests, ignore_index=True) if ttests else pd.DataFrame()
+lme_data = pd.concat(lme_frames, ignore_index=True)
+lme_omnibus = pd.DataFrame(lme_stats)
+pairwise = pd.concat(lme_contrasts, ignore_index=True)
+lme_diagnostics = pd.DataFrame(lme_logs)
+lme_fixed = pd.concat(lme_coefficients, ignore_index=True)
 
 if SAVESTATS:
-    for name, frame in (('geodists', summary), ('geodist_anova', anova), ('geodist_pairwise', pairwise)):
+    for name, frame in (('geodists', summary), ('geodist_lme_data', lme_data),
+                        ('geodist_lme_omnibus', lme_omnibus), ('geodist_lme_pairwise', pairwise),
+                        ('geodist_lme_diagnostics', lme_diagnostics),
+                        ('geodist_lme_fixed_effects', lme_fixed)):
         frame.to_csv(Path(save_dir) / f'{name}_{gd_shuffle}.csv', index=False)
 
 
@@ -296,50 +449,54 @@ if sim_config['status'] != 'complete':
 sim_raw = pd.read_csv(TABLE_DIR / 'results.csv')
 sim_fitted = (sim_raw.loc[sim_raw.method == 'fitted_data_total']
               .groupby(['case', 'task_pair', 'pair', 'patient', 'task', 'category'],
-                       as_index=False).fraction.mean()) # Take average
+                       as_index=False).fraction.mean())
+
+# Retain the existing repeat means; add only the IDs needed by the shared LME.
+sim_model_data = sim_fitted.rename(columns={'category': 'alignment', 'fraction': 'var_exp'}).copy()
+sim_model_data['key'] = sim_model_data['pair_id'] = sim_model_data['pair']
+sim_model_data[['session_1', 'session_2']] = sim_model_data['pair'].str.split('__', expand=True)
+sim_model_data['session'] = ['vA' if task == pair.split('/')[0] else 'vB'
+                             for task, pair in zip(sim_model_data.task, sim_model_data.task_pair)]
+sim_models = {}
+for sim_case in range(1, 4):
+    fitted, _, diagnostics = fit_geodesic_lme(
+        sim_model_data.loc[sim_model_data['case'].eq(sim_case)], alignment=True)
+    sim_models[sim_case] = (fitted, diagnostics)
 
 fig_set(font_size=10, linewidth=0.8)
-stats = []
-anovas = []
+stats, sim_omnibus = [], []
 for task_pair in PAIRS:
-    for sim_case in range(1,4):
+    for sim_case in range(1, 4):
         session_tasks = dict(zip(['vA', 'vB'], task_pair.split('/')))
         palette = {'vA': "#EF4B6A", 'vB': '#1E5EAA'}
-        # Same long-format columns as Fig. 6C, retaining pair and patient identifiers.
-        # vA/vB refer to the first/second task in task_pair, not two new subjects.
-        # sim_fitted already averages the 100 repeats within each session pair.
         df = (sim_fitted.loc[(sim_fitted.case == sim_case)
                             & (sim_fitted.task_pair == task_pair)]
-            .rename(columns={'category': 'alignment', 'fraction': 'var_exp'}).copy())
+              .rename(columns={'category': 'alignment', 'fraction': 'var_exp'}).copy())
         df['session'] = df.task.map({task: sess for sess, task in session_tasks.items()})
-
-        # Match empirical Fig. 6C: independent-group tests on session-pair means,
-        # with no patient averaging. Overall alignment contrasts pool vA and vB.
-        # These tests do not model pairing or dependence among pairs sharing patients.
-        # BH-FDR corrects the three overall alignment comparisons within this panel.
-        df_anova = pg.anova(dv='var_exp', between=['session', 'alignment'], data=df)
-        df_stats = pg.pairwise_tests(dv='var_exp', between=['session', 'alignment'], data=df, padjust='fdr_bh')
+        stat, df_stats = geodesic_lme_tests(sim_models[sim_case][0], task_pair, alignment=True)
         stats.append(df_stats.assign(task_pair=task_pair, case=sim_case))
-        anovas.append(df_anova.assign(task_pair=task_pair, case=sim_case))
+        sim_omnibus.append(dict(stat, task_pair=task_pair, case=sim_case))
 
         fig, ax = plt.subplots(figsize=(2.5, 2.5), dpi=300)
         sns.stripplot(data=df, x='alignment', y='var_exp', hue='session', ax=ax,
-                    order=ORDER, hue_order=['vA', 'vB'], palette=palette,
-                    size=3, linewidth=0.8, dodge=True, jitter=False, legend=False, alpha=0.7)
+                      order=ORDER, hue_order=['vA', 'vB'], palette=palette,
+                      size=3, linewidth=0.8, dodge=True, jitter=False, legend=False, alpha=0.7)
         for sess in ['vA', 'vB']:
             ys = df.loc[df.session == sess].groupby('alignment').var_exp.mean().reindex(ORDER)
             ax.plot([0, 1, 2], ys, lw=0.8, c=palette[sess], zorder=4)
             ax.scatter([0, 1, 2], ys, s=30, fc=palette[sess], ec='k', linewidth=0.8, zorder=5)
-        ax.set(xticks=[0, 1, 2], xticklabels=['Top\nfactors', 'More\naligned', 'Less\naligned'], ylim=(0.25,0.75),
-            xlim=(-.5, 2.5), xlabel='', ylabel='Proportional variance explained')
+        ax.set(xticks=[0, 1, 2], xticklabels=['Top\nfactors', 'More\naligned', 'Less\naligned'],
+               ylim=(0.25, 0.75), xlim=(-.5, 2.5), xlabel='', ylabel='Proportional variance explained')
         ax.set_title(f'Case {sim_case}: {CASES[sim_case]}\n{task_pair}')
-        finish_plot(filename=f'case_{sim_case}_{task_pair.replace("/", "_")}', save_dir=PLOT_DIR, savefig=SAVEFIG, show=SHOW)
+        finish_plot(filename=f'case_{sim_case}_{task_pair.replace("/", "_")}',
+                    save_dir=PLOT_DIR, savefig=SAVEFIG, show=SHOW)
 
 if SAVESTATS:
-    pd.concat(stats, ignore_index=True).to_csv('stats/subspace_simulation.csv', index=False)
-    pd.concat(anovas, ignore_index=True).to_csv('stats/subspace_simulation_anova.csv', index=False)
-
-
+    pd.concat(stats, ignore_index=True).to_csv(ROOT / 'stats/subspace_simulation_lme_pairwise.csv', index=False)
+    pd.DataFrame(sim_omnibus).to_csv(ROOT / 'stats/subspace_simulation_lme_omnibus.csv', index=False)
+    pd.DataFrame([dict(diagnostics, case=case) for case, (_, diagnostics) in sim_models.items()]).to_csv(
+        ROOT / 'stats/subspace_simulation_lme_diagnostics.csv', index=False)
+    sim_model_data.to_csv(ROOT / 'stats/subspace_simulation_lme_data.csv', index=False)
 
 
 #%% Subspace alignment (Fig 6C, align)
@@ -397,24 +554,33 @@ def calc_var_exp(row, n_in_low_group=None):
         'vB_less': np.sum(varB_p[n_in_low_group:]) / np.sum(varB)
     }
 
-stats = []
-anovas = []
+# Preserve the existing empirical calculation and plotting values; retain pair IDs for inference.
+alignment_tables = []
 df_pairs = get_paired_df(df_all)
 for j in range(3):
-    df_pair = df_pairs[df_pairs.task_pair == TASK_PAIRS[j]]
-    results = df_pair.reset_index(drop=True).apply(calc_var_exp, axis=1)
-    df_pair = pd.concat([df_pair.reset_index(drop=True), results.apply(pd.Series)], axis=1)
-    df = pd.melt(df_pair, id_vars=['task_pair'],
-                value_vars=['vA_top', 'vA_more', 'vA_less', 'vB_top', 'vB_more', 'vB_less'],
-                var_name='type', value_name='var_exp')
+    df_pair = df_pairs[df_pairs.task_pair == TASK_PAIRS[j]].reset_index(drop=True).copy()
+    results = df_pair.apply(calc_var_exp, axis=1)
+    df_pair = pd.concat([df_pair, results.apply(pd.Series)], axis=1)
+    df_pair['patient'] = df_pair.subj
+    df_pair['session_1'] = df_pair.task_1.apply(lambda task: task.session_key)
+    df_pair['session_2'] = df_pair.task_2.apply(lambda task: task.session_key)
+    df_pair['key'] = df_pair['pair_id'] = df_pair.session_1 + '__' + df_pair.session_2
+    df = pd.melt(df_pair, id_vars=['key', 'pair_id', 'patient', 'task_pair', 'session_1', 'session_2'],
+                 value_vars=['vA_top', 'vA_more', 'vA_less', 'vB_top', 'vB_more', 'vB_less'],
+                 var_name='type', value_name='var_exp')
     df['session'] = df['type'].str.split('_').str[0]
     df['alignment'] = df['type'].str.split('_').str[1]
-    df_anova = pg.anova(dv='var_exp', between=['session', 'alignment'], data=df)
-    df_stats = pg.pairwise_tests(dv='var_exp', between=['session', 'alignment'], data=df, padjust='fdr_bh')
+    alignment_tables.append(df)
+alignment_data = pd.concat(alignment_tables, ignore_index=True)
+alignment_model, _, alignment_diagnostics = fit_geodesic_lme(alignment_data, alignment=True)
 
+stats, alignment_omnibus = [], []
+for j in range(3):
+    df_pair = df_pairs[df_pairs.task_pair == TASK_PAIRS[j]]
+    df = alignment_data.loc[alignment_data.task_pair.eq(TASK_PAIRS[j])]
+    stat, df_stats = geodesic_lme_tests(alignment_model, TASK_PAIRS[j], alignment=True)
     stats.append(df_stats.assign(task_pair=TASK_PAIRS[j]))
-    anovas.append(df_anova.assign(task_pair=TASK_PAIRS[j]))
-
+    alignment_omnibus.append(dict(stat, task_pair=TASK_PAIRS[j]))
 
     # BH-FDR correction across the three alignment comparisons within this task pair.
     df_ = df_stats.query('Contrast=="alignment"')
@@ -422,30 +588,28 @@ for j in range(3):
     mh = df_[(df_.A=='less')&(df_.B=='top')]['p-corr'].iloc[0]
     ml = df_[(df_.A=='more')&(df_.B=='top')]['p-corr'].iloc[0]
 
-    fig, ax = plt.subplots(figsize=(2.5,2.5), dpi=300)
+    fig, ax = plt.subplots(figsize=(2.5, 2.5), dpi=300)
     sns.stripplot(data=df, x='alignment', y='var_exp', hue='session', ax=ax,
-                palette=[TASK_CLR[df_pair.iloc[0].task_1.task], TASK_CLR[df_pair.iloc[0].task_2.task]],
-                size=3, linewidth=1, dodge=True, jitter=False, legend=None, alpha=1)
-
+                  palette=[TASK_CLR[df_pair.iloc[0].task_1.task], TASK_CLR[df_pair.iloc[0].task_2.task]],
+                  size=3, linewidth=1, dodge=True, jitter=False, legend=None, alpha=1)
     for sess in ['vA', 'vB']:
         df_ = df[df.session==sess]
         ys = [df_[df_.alignment=='top']['var_exp'].mean(),
               df_[df_.alignment=='more']['var_exp'].mean(),
               df_[df_.alignment=='less']['var_exp'].mean()]
         c = TASK_CLR[df_pair.iloc[0].task_1.task] if sess == 'vA' else TASK_CLR[df_pair.iloc[0].task_2.task]
-        plt.plot([0,1,2], ys, lw=0.8, c=c, zorder=4)
-        plt.scatter([0,1,2], ys, s=30, fc=c, ec='k', linewidth=0.8, zorder=5)
-
-    plt.xticks([0,1,2], ['Top\nfactors', 'More\naligned', 'Less\naligned'])
-    plt.xlim([-0.5,2.5])
-    plt.ylim([0.25, 0.75])
-    plt.xlabel('')
-    plt.ylabel('Proportional variance explained')
-    plt.title(f'Task pair: {TASK_PAIRS[j]}\nEmpirical')
-    save_dir = os.path.join('plots', 'principal_angles')
+        ax.plot([0, 1, 2], ys, lw=0.8, c=c, zorder=4)
+        ax.scatter([0, 1, 2], ys, s=30, fc=c, ec='k', linewidth=0.8, zorder=5)
+    ax.set(xticks=[0, 1, 2], xticklabels=['Top\nfactors', 'More\naligned', 'Less\naligned'],
+           ylim=(0.25, 0.75), xlim=(-.5, 2.5), xlabel='', ylabel='Proportional variance explained')
+    ax.set_title(f'Task pair: {TASK_PAIRS[j]}\nEmpirical')
+    save_dir = ROOT / 'plots/principal_angles'
     finish_plot(filename=f'var_explained_perTaskPair_{TASK_PAIRS[j]}', save_dir=save_dir, savefig=SAVEFIG)
 
 if SAVESTATS:
-    pd.concat(stats, ignore_index=True).to_csv('stats/subspace_alignment.csv', index=False)
-    pd.concat(anovas, ignore_index=True).to_csv('stats/subspace_alignment_anova.csv', index=False)
+    pd.concat(stats, ignore_index=True).to_csv(ROOT / 'stats/subspace_alignment_lme_pairwise.csv', index=False)
+    pd.DataFrame(alignment_omnibus).to_csv(ROOT / 'stats/subspace_alignment_lme_omnibus.csv', index=False)
+    pd.DataFrame([alignment_diagnostics]).to_csv(ROOT / 'stats/subspace_alignment_lme_diagnostics.csv', index=False)
+    alignment_data.to_csv(ROOT / 'stats/subspace_alignment_lme_data.csv', index=False)
 
+# %%

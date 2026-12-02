@@ -215,15 +215,16 @@ def _p_latex(p):
 
 
 def summary_statistics(distances):
-    """Return 24 ANOVAs and 72 two-sided, equal-variance independent t-tests.
+    """Return 24 Wald omnibus tests and 72 two-sided LME contrasts.
 
-    Preserve the existing figures' analysis: one observation per session pair
-    per group, using the already averaged ``rand`` and ``shuf`` columns. The
-    three contrasts within each panel form a Bonferroni family. Export all
-    contrasts even when the omnibus ANOVA is nonsignificant. T is A minus B.
-    No correction is applied across panels or figures, and these are not
-    repeated-measures tests despite the connected observations in the plots.
+    Fit one REML model per dimension set, jointly across sensory comparisons.
+    Use the already averaged ``rand`` and ``shuf`` distances, with Bonferroni
+    correction across the three contrasts within each panel. z is A minus B.
     """
+    import warnings
+    import statsmodels.formula.api as smf
+    from patsy import build_design_matrices
+
     keys = ['comparison', 'style', 'session_1', 'session_2']
     required = set(keys + ['subj', 'task_pair', *GROUP_LABELS])
     missing = required - set(distances.columns)
@@ -241,54 +242,116 @@ def summary_statistics(distances):
     if not np.isfinite(distances[list(GROUP_LABELS)].to_numpy(dtype=float)).all():
         raise ValueError('Distances must be finite; no observations are silently dropped.')
 
-    rows = []
+    # With one physical pair or a three-task triangle per patient, shared-session
+    # intercept covariance equals patient + physical-pair intercept covariance.
+    # A separate session component would therefore be aliased with these two.
+    for _, recordings in distances[['subj', 'session_1', 'session_2']].drop_duplicates().groupby('subj'):
+        sessions = sorted(set(recordings.session_1) | set(recordings.session_2))
+        membership = np.array([(recordings.session_1.eq(s) | recordings.session_2.eq(s)).to_numpy()
+                               for s in sessions], dtype=float).T
+        pair_ids = (recordings.session_1 + '__' + recordings.session_2).to_numpy()
+        if not np.array_equal(membership @ membership.T, 1 + np.equal.outer(pair_ids, pair_ids)):
+            raise ValueError('Shared-session structure changed; update the LME random effects.')
+
     for comparison in COMPARISON_ORDER:
-        reference_pairs = None
-        for panel, (style, title) in enumerate(PANEL_TITLES.items(), start=1):
-            subset = distances.loc[(distances.comparison == comparison) & (distances['style'] == style)]
-            pairs = set(subset[['session_1', 'session_2']].itertuples(index=False, name=None))
-            if reference_pairs is not None and pairs != reference_pairs:
-                raise ValueError(f'{comparison}: session pairs differ between panels.')
-            reference_pairs = pairs
+        subsets = [distances.loc[(distances.comparison == comparison) & (distances['style'] == style)]
+                   for style in PANEL_TITLES]
+        reference_pairs = set(subsets[0][['session_1', 'session_2']].itertuples(index=False, name=None))
+        if len(reference_pairs) < 2:
+            raise ValueError(f'{comparison}: need at least two session pairs.')
+        if any(set(subset[['session_1', 'session_2']].itertuples(index=False, name=None)) != reference_pairs
+               for subset in subsets[1:]):
+            raise ValueError(f'{comparison}: session pairs differ between panels.')
+
+    rows, diagnostics = [], []
+    for panel, (style, title) in enumerate(PANEL_TITLES.items(), start=1):
+        table = distances.loc[distances['style'] == style].copy()
+        table['pair'] = table.session_1 + '__' + table.session_2
+        table['comparison_pair'] = table.comparison + ':' + table['pair']
+        long = table.melt(id_vars=['subj', 'comparison', 'pair', 'comparison_pair'],
+                          value_vars=['data', 'shuf', 'rand'], var_name='type', value_name='geodist')
+        long['type'] = pd.Categorical(long['type'], categories=['data', 'shuf', 'rand'])
+        long['comparison'] = pd.Categorical(long.comparison, categories=COMPARISON_ORDER)
+        formula = 'geodist ~ C(type) * C(comparison)'
+        model = smf.mixedlm(formula, long, groups='subj', re_formula='1',
+                            vc_formula={'pair': '0 + C(pair)',
+                                        'patient_condition': '0 + C(type)',
+                                        'comparison_pair': '0 + C(comparison_pair)'}, missing='raise')
+        if np.linalg.matrix_rank(model.exog) != model.k_fe:
+            raise ValueError(f'{style}: LME fixed effects are not identifiable.')
+        for method in ['lbfgs', 'powell']:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                fitted = model.fit(reml=True, method=method, maxiter=3000, disp=False)
+            messages = list(dict.fromkeys(str(w.message) for w in caught))
+            covariance = fitted.cov_params().loc[fitted.fe_params.index, fitted.fe_params.index].to_numpy()
+            valid = (fitted.converged and np.isfinite(covariance).all()
+                     and np.linalg.eigvalsh(covariance).min() > 0
+                     and not any('Hessian' in message for message in messages))
+            if valid:
+                break
+        else:
+            raise RuntimeError(f'{style}: LME failed numerical checks: {messages}')
+        for message in messages:
+            warnings.warn(f'{style} LME: {message}', RuntimeWarning)
+        model_counts = dict(n_model_pairs=table['pair'].nunique(), n_model_patients=table.subj.nunique(),
+                            n_model_observations=len(long), n_model_comparison_pairs=len(table))
+        diagnostics.append(dict(
+            style=style, formula=formula, method=f'REML / {method.upper()}',
+            converged=bool(fitted.converged), positive_fixed_covariance=bool(valid),
+            log_likelihood=float(fitted.llf), warnings='; '.join(messages), **model_counts,
+            variance_patient=float(fitted.cov_re.iloc[0, 0]), variance_residual=float(fitted.scale),
+            **{f'variance_{name}': float(value) for name, value in zip(model.exog_vc.names, fitted.vcomp)}))
+
+        for comparison in COMPARISON_ORDER:
+            subset = table.loc[table.comparison == comparison]
             n = len(subset)
-            if n < 2:
-                raise ValueError(f'{comparison}/{style}: need at least two session pairs.')
             groups = {key: subset[key].to_numpy(dtype=float) for key in GROUP_LABELS}
             common = dict(
                 figure=f'geodist_3panel_{comparison}', comparison=comparison,
                 comparison_title=COMPARISON_TITLES[comparison], task_pair=subset.task_pair.iloc[0],
                 panel=panel, style=style, panel_title=title,
-                n_session_pairs=n, n_subjects=subset.subj.nunique(),
+                n_session_pairs=n, n_subjects=subset.subj.nunique(), **model_counts,
                 n_data=n, n_rand=n, n_shuf=n,
                 mean_data=groups['data'].mean(), mean_rand=groups['rand'].mean(),
                 mean_shuf=groups['shuf'].mean(), shuffle_source='shuf',
             )
-            anova = f_oneway(*groups.values())
-            if np.isnan(anova.statistic) or not np.isfinite(anova.pvalue):
-                raise ValueError(f'{comparison}/{style}: ANOVA is undefined.')
-            anova_row = dict(common, test='anova', Source='type', ddof1=2, ddof2=3*n-3,
-                             F=anova.statistic, **{'p-unc': anova.pvalue, 'p-adjust': 'none'})
+            levels = list(GROUP_LABELS)
+            grid = pd.DataFrame({'type': levels, 'comparison': comparison})
+            design = np.asarray(build_design_matrices([model.data.design_info], grid)[0])
+            contrasts = np.vstack([design[levels.index(a)] - design[levels.index(b)] for a, b in CONTRASTS])
+            joint = np.zeros((2, len(fitted.params)))
+            joint[:, :model.k_fe] = contrasts[:2]
+            omnibus = fitted.wald_test(joint, use_f=False, scalar=True)
+            omnibus_row = dict(common, test='omnibus', method='LME Wald chi-square', Source='type', df=2,
+                               chi2=float(omnibus.statistic),
+                               **{'p-unc': float(omnibus.pvalue), 'p-adjust': 'none'})
+            tests = fitted.t_test(contrasts, use_t=False)
+            interval = tests.conf_int(alpha=.05)
             pairwise = []
-            for a, b in CONTRASTS:
-                test = ttest_ind(groups[a], groups[b], equal_var=True)
-                if np.isnan(test.statistic) or not np.isfinite(test.pvalue):
-                    raise ValueError(f'{comparison}/{style}: {a} vs {b} t-test is undefined.')
-                p_corr = min(test.pvalue * len(CONTRASTS), 1.0)
+            for index, (a, b) in enumerate(CONTRASTS):
+                z, p = float(tests.tvalue[index]), float(tests.pvalue[index])
+                p_corr = min(p * len(CONTRASTS), 1.0)
                 report = (f"``{GROUP_LABELS[a]}'' and ``{GROUP_LABELS[b]}'': "
-                          f'$T({2*n-2})={test.statistic:.2f}$, {_p_latex(p_corr)}')
+                          f'$z={z:.2f}$, {_p_latex(p_corr)}')
                 pairwise.append(dict(
-                    common, test='pairwise', Contrast='type', A=a, B=b,
-                    Paired=False, Parametric=True, equal_var=True, alternative='two-sided',
-                    T=test.statistic, dof=2*n-2, n_comparisons=len(CONTRASTS),
-                    **{'p-unc': test.pvalue, 'p-corr': p_corr, 'p-adjust': 'bonf'},
-                    manuscript_latex=report,
+                    common, test='pairwise', method='LME Wald z', Contrast='type', A=a, B=b,
+                    alternative='two-sided', z=z, difference=float(tests.effect[index]),
+                    SE=float(tests.sd[index]), ci95_low=float(interval[index, 0]),
+                    ci95_high=float(interval[index, 1]), ci_adjustment='none',
+                    n_comparisons=len(CONTRASTS),
+                    **{'p-unc': p, 'p-corr': p_corr, 'p-adjust': 'bonf'}, manuscript_latex=report,
                 ))
-            anova_row['manuscript_latex'] = '; '.join([
-                f'$F(2,{3*n-3})={anova.statistic:.2f}$, {_p_latex(anova.pvalue)}',
+            omnibus_row['manuscript_latex'] = '; '.join([
+                rf'$\chi^2(2)={float(omnibus.statistic):.2f}$, {_p_latex(float(omnibus.pvalue))}',
                 pairwise[0]['manuscript_latex'], pairwise[1]['manuscript_latex'],
             ])
-            rows.extend([anova_row, *pairwise])
-    return pd.DataFrame(rows)
+            rows.extend([omnibus_row, *pairwise])
+    stats = pd.DataFrame(rows)
+    stats['comparison'] = pd.Categorical(stats.comparison, categories=COMPARISON_ORDER, ordered=True)
+    stats = stats.sort_values(['comparison', 'panel'], kind='stable').reset_index(drop=True)
+    stats.attrs['lme_diagnostics'] = diagnostics
+    return stats
 
 
 def write_summary_stats(distances, output=SUMMARY_STATS_FILE):
@@ -297,29 +360,12 @@ def write_summary_stats(distances, output=SUMMARY_STATS_FILE):
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     # Nullable dtypes preserve integral degrees of freedom and blank N/A cells.
-    for column in ['ddof1', 'ddof2', 'dof', 'n_comparisons']:
+    for column in ['df', 'n_comparisons']:
         stats[column] = stats[column].astype('Int64')
-    for column in ['Paired', 'Parametric', 'equal_var']:
-        stats[column] = stats[column].astype('boolean')
     stats.to_csv(output, index=False)
+    diagnostics_file = output.with_name(output.stem + '_lme_diagnostics.csv')
+    pd.DataFrame(stats.attrs['lme_diagnostics']).to_csv(diagnostics_file, index=False)
     return stats
-
-#%% Optional export of cached statistics only
-
-if __name__ == '__main__':
-    import sys
-    if '--stats-only' in sys.argv:
-        import argparse
-        parser = argparse.ArgumentParser(description='Export cached sensory-control statistics.')
-        parser.add_argument('--stats-only', action='store_true')
-        parser.add_argument('--input', type=Path, default=GEODIST_FILE)
-        parser.add_argument('--output', type=Path, default=SUMMARY_STATS_FILE)
-        args = parser.parse_args()
-        exported = write_summary_stats(pd.read_pickle(args.input), args.output)
-        print(f'Saved {len(exported)} tests: {args.output}')
-        raise SystemExit(0)
-
-fig_set()
 
 #%% compute and store principal-angle data
 
@@ -425,7 +471,7 @@ for _, row in df_results.iterrows():
 
 
 #%% store geodesic distances and make 24 summary figures
-
+fig_set(font_size=8, linewidth=LW)
 geodist_rows = []
 for _, row in df_results.iterrows():
     for style in ['more', 'less', 'full']:
@@ -476,12 +522,12 @@ for comparison in COMPARISON_ORDER:
             plt.plot([0, 1, 2], [result['shuf'], result['data'], result['rand']], c=color, marker='o', markersize=3)
             plt.errorbar(0, result['shuf'], yerr=result['shuf_std'], c=color, capsize=3)
             plt.errorbar(2, result['rand'], yerr=result['rand_std'], c=color, capsize=3)
-        plt.xticks([0, 1, 2], ['Shuffled', 'Data', 'Random'], rotation=45)
+        plt.xticks([0, 1, 2], ['Lower\nbound', 'Data', 'Random'])
         plt.xlim([-0.5, 2.5])
         plt.yticks(np.linspace(0, 180, 5))
         plt.ylabel('Subspace distance (deg)')
         plt.title(f'{comparison}, {style}, p={anova.pvalue:.2e}')
-        finish_plot(filename=f'geodist_{comparison}_{style}', save_dir=SUMMARY_PLOT_DIR, savefig=SAVEFIG, show=False)
+        finish_plot(filename=f'geodist_{comparison}_{style}', save_dir=SUMMARY_PLOT_DIR, savefig=SAVEFIG, show=True)
 
 if ttests:
     df_stats = pd.DataFrame(ttests)
@@ -489,17 +535,18 @@ if ttests:
     print(f'Saved geodesic statistics: {STATS_FILE}')
 
 
-#%% three-panel geodesic summaries
+#%% three-panel geodesic summaries (LME statistics)
 
 df_geodist = pd.read_pickle(GEODIST_FILE)
 df_summary_stats = write_summary_stats(df_geodist, SUMMARY_STATS_FILE)
 print(f'Saved all three-panel statistics: {SUMMARY_STATS_FILE}')
 #%% plot three-panel geodesic summaries
 
+fig_set(font_size=6, linewidth=LW)
 for comparison in COMPARISON_ORDER:
     comparison_geodists = df_geodist[df_geodist.comparison == comparison].copy()
     n_samples = len(comparison_geodists[['session_1', 'session_2']].drop_duplicates())
-    fig, axes = plt.subplots(1, 3, figsize=(5, 2.5), dpi=300, sharey=True)
+    fig, axes = plt.subplots(1, 3, figsize=(4,2), dpi=300, sharey=True)
 
     for ax, style in zip(axes, PANEL_TITLES):
         sub_geodists = comparison_geodists[comparison_geodists['style'] == style].copy()
@@ -516,7 +563,7 @@ for comparison in COMPARISON_ORDER:
         panel_stats = df_summary_stats[(df_summary_stats.comparison == comparison)
                                        & (df_summary_stats['style'] == style)]
         for name_1, name_2, label in [
-            ('data', 'shuf', 'Shuffled vs Data'),
+            ('data', 'shuf', 'LB vs Data'),
             ('data', 'rand', 'Data vs Random'),
         ]:
             # Use the exported tests for the figure annotations as well.
@@ -530,11 +577,11 @@ for comparison in COMPARISON_ORDER:
                 sig = '*'
             else:
                 sig = 'n.s.'
-            ax.plot([], [], linestyle='none', label=f'{label}: {sig}, p={p_corr:.2g}')
+            ax.plot([], [], linestyle='none', label=f'{label}: {sig}')
 
         panel_title = PANEL_TITLES[style]
         ax.set_title(panel_title)
-        ax.set_xticks([0, 1, 2], ['Shuffled', 'Data', 'Random'], rotation=0)
+        ax.set_xticks([0, 1, 2], ['Lower\nbound (LB)', 'Data', 'Random'], rotation=0)
         ax.set_xlim([-0.5, 2.5])
         ax.set_yticks(np.linspace(0, 180, 5))
         ax.legend(handlelength=0, handletextpad=0, loc='best', fontsize=6, frameon=False)

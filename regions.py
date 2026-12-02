@@ -205,8 +205,9 @@ for j in range(len(TASK_NAMES)):
 def summarize_hpc_power(hpc_power):
     x = np.asarray(hpc_power, dtype=float)
     dip, pval = diptest(x)
+    # The center interval and the combined edge intervals both have width 0.4.
     return {'n': len(x),'median': np.median(x),'mean': np.mean(x),'iqr': np.percentile(x, 75) - np.percentile(x, 25),
-            'pct_center': np.mean((x >= 0.33) & (x <= 0.67)) * 100,'pct_edge': np.mean((x <= 0.2) | (x >= 0.8)) * 100,
+            'pct_center': np.mean((x >= 0.3) & (x <= 0.7)) * 100,'pct_edge': np.mean((x <= 0.2) | (x >= 0.8)) * 100,
             'dip': dip,'dip_p': pval,}
 
 hpc_powers = collections.defaultdict(list)
@@ -328,6 +329,6 @@ for j, (task, (hpc, acc)) in enumerate(beats.items()):
     ax.bar_label(bar_acc, padding=2, fmt='%.1f', fontsize=8)
 
 plt.xticks([0,1,2], [t.capitalize() for t in TASK_NAMES])
-plt.ylabel('Percentage (%)')
+plt.ylabel('Percentage of units (%)')
 
 finish_plot(filename=f'summary_percent_units_beats_shuffle', save_dir=SAVE_DIR, savefig=SAVEFIG)

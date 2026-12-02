@@ -47,8 +47,8 @@ The six analysis files contain interactive `#%%` cells organized by figure panel
 
 - `scripts/subspace_alignment.py` contains calculations of principal angles, geodesic distances, and variance explained.
 - `scripts/shift_controls.py` contains regional shift controls with fixed-rank FA fitting.
-- `scripts/subspace_simulation/` contains scripts for generating activity, simulating subspace alignment, and validating results.
-- `scripts/sensory_inputs/` contains scripts for synchronizing and stitching videos, extracting full-frame optical-flow motion energy, and calculating acoustic RMS in neural time bins. These measurements feed `sensory_inputs.py` for Fig S12–S13. See the [workflow guide](scripts/sensory_inputs/README.md) for commands and environment requirements, and the [processing record](scripts/sensory_inputs/README_process_motion.md) for processing choices and retained outputs.
+- `scripts/subspace_simulation/` contains scripts for generating activity, simulating subspace alignment, and validating results. See the [simulation workflow](scripts/subspace_simulation/README.md).
+- `scripts/sensory_inputs/` contains scripts for synchronizing and stitching videos, extracting full-frame optical-flow motion energy, and calculating acoustic RMS in neural time bins. These measurements feed `sensory_inputs.py` for Fig S12–S13. See the [workflow guide](scripts/sensory_inputs/README.md) for commands and environment requirements, and the [processing record](scripts/sensory_inputs/process_record.md) for processing choices and retained outputs.
 
 # Figure index
 

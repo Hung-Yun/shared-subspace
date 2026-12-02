@@ -40,26 +40,46 @@ plot_trfr_all(df_all, subject='YFD', unit_id='times_mRT2bHb02_2318', savefig=SAV
 
 #%% Plots the variance explained by each FA dimension, use subject A as example (Fig 3B, subspace)
 
-df = get_single_subj_df(df_all, 'A')
-s1 = df.iloc[0].session_class
-s2 = df.iloc[1].session_class
-s3 = df.iloc[2].session_class
-s1.choose_channels(min_fr=MIN_FR, must_have_cluster=True)
-s2.choose_channels(min_fr=MIN_FR, must_have_cluster=True)
-s3.choose_channels(min_fr=MIN_FR, must_have_cluster=True)
-common = list(set(s1.chosen_chan.filename) & 
-              set(s2.chosen_chan.filename) & 
-              set(s3.chosen_chan.filename))
+df_example = get_single_subj_df(df_all, 'A')
+if df_example is None or len(df_example) != 3:
+    raise ValueError('The Figure 3 example requires exactly three task sessions.')
+example_sessions = df_example.session_class.tolist()
+for session in example_sessions:
+    session.choose_channels(min_fr=MIN_FR, must_have_cluster=True)
+common = set.intersection(*(set(s.chosen_chan.filename) for s in example_sessions))
+if not common:
+    raise ValueError('The Figure 3 example has no selected units common to all tasks.')
+
+# Keep the recording's channel order and use the first task's unit ranking for Fig. 3F.
+cumulative_rows, unit_rows = [], []
+unit_order = None
+for session in example_sessions:
+    indices = np.where(session.df_chan.filename.isin(common))[0]
+    session.find_y(indices).find_subspace()
+    curve = np.cumsum(session.FA.explained_variance_ratio_) * 100
+    threshold_index = int(np.where(curve >= 95)[0][0])
+    cumulative_rows.extend(dict(session_key=session.session_key, task=session.task,
+                                factor_dimension=i, cumulative_shared_variance_pct=float(value),
+                                threshold_dimension=threshold_index)
+                           for i, value in enumerate(curve))
+    values = session.FA.shared_var_per_unit * 100
+    if unit_order is None:
+        unit_order = np.argsort(values)
+    filenames = session.df_chan.iloc[indices].filename.to_numpy()
+    unit_rows.extend(dict(session_key=session.session_key, task=session.task,
+                          unit_index=i, unit_id=str(filenames[index]),
+                          shared_variance_pct=float(values[index]))
+                     for i, index in enumerate(unit_order))
+example_cumulative = pd.DataFrame(cumulative_rows)
+example_units = pd.DataFrame(unit_rows)
 
 plt.figure(figsize=(2.5,2.5), dpi=300)
-for i in range(len(df)):
-    s = df.iloc[i].session_class
-    s.find_y(np.where(s.df_chan.filename.isin(common))[0]).find_subspace()
-    data = np.cumsum(s.FA.explained_variance_ratio_)*100
-    plt.scatter(range(len(data)), data, s=5, c=TASK_CLR[s.task])
-    plt.plot(range(len(data)), data, lw=LW, ls='-', c=TASK_CLR[s.task], label=s.task)
-    # vertical line where cumulative variance explained reaches 95%
-    plt.axvline(np.where(data>=95)[0][0], ls='--', lw=LW, c=TASK_CLR[s.task])
+for task in example_cumulative.task.unique():
+    frame = example_cumulative.loc[example_cumulative.task.eq(task)]
+    data = frame.cumulative_shared_variance_pct.to_numpy()
+    plt.scatter(frame.factor_dimension, data, s=5, c=TASK_CLR[task])
+    plt.plot(frame.factor_dimension, data, lw=LW, ls='-', c=TASK_CLR[task], label=task)
+    plt.axvline(frame.threshold_dimension.iloc[0], ls='--', lw=LW, c=TASK_CLR[task])
 
 plt.axhline(95, ls='--', lw=LW, c='k')
 plt.ylabel('Cumulative shared\nvariance explained (%)')
@@ -71,12 +91,16 @@ save_dir = os.path.join('plots', 'subspace')
 finish_plot(filename='cumulative_var_explained', save_dir=save_dir, savefig=SAVEFIG)
 
 #%% Plot shared dimensionality and number of units (Fig 3C-E, subspace)
-for i in range(len(df_all)):
-    s = df_all.iloc[i].session_class
-    s.choose_channels().find_y().find_subspace()
-
-n_units = df_all['session_class'].apply(lambda s: s.FA.n_components)
-d_shared = df_all['session_class'].apply(lambda s: s.FA.d_shared)
+session_rows = []
+for row in df_all.itertuples():
+    session = row.session_class
+    session.choose_channels().find_y().find_subspace()
+    n_units, d_shared = int(session.FA.n_components), int(session.FA.d_shared)
+    session_rows.append(dict(Patient=row.Patient, Task=session.task, session_key=session.session_key,
+                             n_units=n_units, d_shared=d_shared, ratio=d_shared / n_units))
+session_characterization = pd.DataFrame(session_rows)
+n_units = session_characterization.n_units
+d_shared = session_characterization.d_shared
 
 res = scipy.stats.linregress(n_units, d_shared)
 pearsonr = res.rvalue
@@ -97,9 +121,7 @@ plt.title(f'Pearson R = {pearsonr:.3f}, N={n_sample}', fontsize=6)
 save_dir = os.path.join('plots', 'subspace')
 finish_plot(filename='d_shared_n_units_scatter', save_dir=save_dir, savefig=SAVEFIG)
 
-dfs = df_all[['Patient','Task','session_class']]
-dfs['d_shared'] = df_all['session_class'].apply(lambda s: s.FA.d_shared)
-dfs['Task'] = dfs['Task'].str.lower()
+dfs = session_characterization[['Patient', 'Task', 'd_shared']].copy()
 result = (
     dfs.groupby('Patient')['d_shared']
       .mean()             # compute average per patient
@@ -138,26 +160,11 @@ finish_plot(filename='d_shared_n_units_ratio', save_dir=save_dir, savefig=SAVEFI
 
 #%% Plot shared variance per unit - use subject A as example. Other examples are XZD (Fig 3F, subspace)
 
-df = get_single_subj_df(df_all, 'A')
-s1 = df.iloc[0].session_class
-s2 = df.iloc[1].session_class
-s3 = df.iloc[2].session_class
-s1.choose_channels(min_fr=MIN_FR, must_have_cluster=True)
-s2.choose_channels(min_fr=MIN_FR, must_have_cluster=True)
-s3.choose_channels(min_fr=MIN_FR, must_have_cluster=True)
-common = list(set(s1.chosen_chan.filename) & 
-              set(s2.chosen_chan.filename) & 
-              set(s3.chosen_chan.filename))
-
 plt.figure(figsize=(2.5,2.5), dpi=300)
-ix = None
-for i in range(len(df)):
-    s = df.iloc[i].session_class
-    s.find_y(np.where(s.df_chan.filename.isin(common))[0]).find_subspace()
-    data = s.FA.shared_var_per_unit*100
-    if ix is None: ix = np.argsort(data)
-    plt.scatter(range(len(data)), data[ix], s=5, c=TASK_CLR[s.task])
-    plt.plot(range(len(data)), data[ix], lw=LW, ls='-', c=TASK_CLR[s.task], label=s.task)
+for task in example_units.task.unique():
+    frame = example_units.loc[example_units.task.eq(task)]
+    plt.scatter(frame.unit_index, frame.shared_variance_pct, s=5, c=TASK_CLR[task])
+    plt.plot(frame.unit_index, frame.shared_variance_pct, lw=LW, ls='-', c=TASK_CLR[task], label=task)
 plt.xlabel('Unit number')
 plt.ylabel('% shared variance')
 plt.title('Subject A')
@@ -171,32 +178,26 @@ finish_plot(filename='pct_shared_var_YFA', save_dir=save_dir, savefig=SAVEFIG)
 #%% Shared variance per unit, one data point for each patient (Fig 3G, subspace)
 
 df_pairs = get_paired_df(df_all)
-xs, ys = [], []
-for i in range(len(df_pairs)):
-    s1,s2 = df_pairs.iloc[i].task_1,df_pairs.iloc[i].task_2
-    s1_common = s1.df_chan.filename.isin(df_pairs.iloc[i].common)
-    s2_common = s2.df_chan.filename.isin(df_pairs.iloc[i].common)
-    s1_id = s1.df_chan[s1_common].index.tolist()
-    s2_id = s2.df_chan[s2_common].index.tolist()
-    s1.find_y(s1_id).find_subspace(); s2.find_y(s2_id).find_subspace()
-
-    x = np.mean(s1.FA.shared_var_per_unit) * 100
-    y = np.mean(s2.FA.shared_var_per_unit) * 100
-    xs.append(x); ys.append(y)
-
-df_pairs['task1'] = xs
-df_pairs['task2'] = ys
+pair_rows = []
+for row in df_pairs.itertuples():
+    pair_id = f'{row.task_1.session_key}__{row.task_2.session_key}'
+    for side, session in enumerate([row.task_1, row.task_2], start=1):
+        indices = session.df_chan[session.df_chan.filename.isin(row.common)].index.tolist()
+        session.find_y(indices).find_subspace()
+        pair_rows.append(dict(pair_id=pair_id, subject=row.subj, task_pair=row.task_pair,
+                              side=side, session_key=session.session_key, task=session.task,
+                              mean_shared_variance_pct=float(np.mean(session.FA.shared_var_per_unit) * 100)))
+pair_characterization = pd.DataFrame(pair_rows)
 
 for j in range(len(TASK_PAIRS)):
-    df_pair = df_pairs[df_pairs.task_pair == TASK_PAIRS[j]]
-    res = pg.wilcoxon(df_pair.task1, df_pair.task2)
+    df_pair = pair_characterization.loc[pair_characterization.task_pair.eq(TASK_PAIRS[j])]
+    paired_values = df_pair.pivot(index='pair_id', columns='side', values='mean_shared_variance_pct')
+    res = pg.wilcoxon(paired_values[1], paired_values[2])
     wval = res.iloc[0]['W-val']
     pval = res.iloc[0]['p-val']
-
-    df_res = pd.melt(df_pair, id_vars=['task_pair'], value_vars=['task1','task2'], value_name='pct_shared_var', var_name='task')
-    task1, task2 = df_pair.task_1.iloc[0].task, df_pair.task_2.iloc[0].task
-    d = {'task1': task1, 'task2': task2}
-    df_res.task = df_res.task.apply(lambda row: d[row])
+    # Preserve the original melted order: all task-1 observations, then task 2.
+    df_res = df_pair.sort_values('side', kind='stable').rename(
+        columns={'mean_shared_variance_pct': 'pct_shared_var'})
 
     fig, ax = plt.subplots(figsize=(2,2.5), dpi=300)
     sns.boxplot(data=df_res, y='pct_shared_var', x='task', fill=False, ax=ax,

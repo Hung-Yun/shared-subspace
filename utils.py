@@ -637,33 +637,13 @@ def plot_trft(stats, pre_ms: int, post_ms: int,
 
 
 
-def plot_trfr_all(df_all, subject: str | None = None, unit_id: str | None = None,
-                  *, savefig: bool = SAVEFIG, show: bool = True):
-    """Plot the three-task firing-rate example used in Fig. 2D-F and Fig. S4.
+def collect_trfr_all(df_all, subject: str | None = None, unit_id: str | None = None):
+    """Return the exact nine event-aligned trace statistics for Fig. 2D-F/S4.
 
-    Inputs
-    ------
-    df_all : pandas.DataFrame
-        Session table containing Patient, Task, and loaded session_class objects
-        with full-resolution spikes and event times for all three tasks.
-    subject : str or None
-        Participant ID, e.g. 'YFD' or 'D'. None uses the original example
-        participants (YFA, YFD, YEX, YEZ) present in df_all.
-    unit_id : str or None
-        Exact unit filename or stem, e.g. 'times_mRT2bHb02_2318.mat' or
-        'times_mRT2bHb02_2318'. None plots every unit selected in all three tasks.
-    savefig, show : bool
-        Save PNG/SVG/PDF outputs and display the figures, respectively.
-
-    Outputs
-    -------
-    list of matplotlib.figure.Figure
-        One nine-panel figure per selected participant/unit, using the existing
-        +/-200 ms windows, 15 ms Gaussian smoothing, and time-bin statistics.
-        The first eligible session of each task is used, as in the original
-        examples. An unavailable requested subject or shared unit raises an error.
+    Uses the first eligible session of each task, 15-ms Gaussian smoothing,
+    -200 through +199 ms, sample SEM and the existing per-alignment BH-FDR.
+    No figures or source files are written.
     """
-
     ANCHOR_CANDIDATES = {
         'podcast': ['onset','offset'],
         'pursuit': ['wait_start', 'chase_start', 'chase_end', 'feedback_start', 'trial_end'],
@@ -686,7 +666,7 @@ def plot_trfr_all(df_all, subject: str | None = None, unit_id: str | None = None
     PRE_MS, POST_MS = 200,200
     SIGMA_MS = 15
     fs = 1000
-    figures = []
+    examples = []
     unit_found = False
 
     for patient in pt_three_tasks:
@@ -710,28 +690,46 @@ def plot_trfr_all(df_all, subject: str | None = None, unit_id: str | None = None
             unit_found = unit_found or bool(common)
 
         for candidate in common:
-            file_name = f'{patient}_{os.path.splitext(candidate)[0]}_x3tasks_smooth_{SIGMA_MS}ms'
-            dir_name = os.path.join('plots', 'single_neuron_tuning', 'across_three_tasks')
-            if savefig and not show and os.path.exists(os.path.join(dir_name, f'{file_name}.png')):
-                print(f'File {file_name}.png already exists. Skipping.')
-                continue
-
-            # The actual plotting
-            fig, ax = plt.subplots(3,3, figsize=(7.5, 7.5), dpi=300, sharey=False)
-            ax = ax.flatten()
-            for ax_ix, (task_name, anchor) in enumerate(ANCHOR_PAIRS):
+            traces = []
+            for task_name, anchor in ANCHOR_PAIRS:
                 task = tasks[task_name]
                 ch = np.where(task.df_chan.filename == candidate)[0][0]
                 sp_full = task.spikes[ch].toarray().squeeze()
-                smoothed_trials = align_trials(task=task, sp_full=sp_full, anchor=anchor, pre_ms=PRE_MS, post_ms=POST_MS, fs=fs, sigma_ms=SIGMA_MS)
-                stats = stats_trft(smoothed_trials=smoothed_trials, grand_mean=float(np.mean(sp_full)), fs=fs, alpha=0.05)
-                plot_trft(stats, pre_ms=PRE_MS, post_ms=POST_MS, label=anchor, ax=ax[ax_ix], finish=False, task=task)
-            plt.suptitle(f'Subject {patient}: {candidate}', fontsize=8, y=1)
-            finish_plot(filename=file_name, save_dir=dir_name, savefig=savefig, show=show)
-            figures.append(fig)
+                trials = align_trials(task=task, sp_full=sp_full, anchor=anchor,
+                                      pre_ms=PRE_MS, post_ms=POST_MS, fs=fs, sigma_ms=SIGMA_MS)
+                stats = stats_trft(trials, grand_mean=float(np.mean(sp_full)), fs=fs, alpha=0.05)
+                traces.append(dict(task=task, anchor=anchor, stats=stats,
+                                   time_ms=np.arange(-PRE_MS, POST_MS)))
+            examples.append(dict(patient=patient, unit_id=candidate, traces=traces,
+                                 pre_ms=PRE_MS, post_ms=POST_MS, sigma_ms=SIGMA_MS, fs=fs))
 
     if requested_unit is not None and not unit_found:
         raise ValueError(f'Unit {unit_id!r} is not selected in all three tasks for {pt_three_tasks}.')
+    return examples
+
+
+def plot_trfr_all(df_all, subject: str | None = None, unit_id: str | None = None,
+                  *, savefig: bool = SAVEFIG, show: bool = True):
+    """Plot Fig. 2D-F/S4 using the same trace statistics as the source-data export.
+
+    Return one nine-panel matplotlib figure per selected participant/unit.
+    An unavailable requested participant or common unit raises ValueError.
+    """
+    figures = []
+    for example in collect_trfr_all(df_all, subject=subject, unit_id=unit_id):
+        patient, candidate = example['patient'], example['unit_id']
+        filename = f"{patient}_{Path(candidate).stem}_x3tasks_smooth_{example['sigma_ms']}ms"
+        directory = os.path.join('plots', 'single_neuron_tuning', 'across_three_tasks')
+        if savefig and not show and os.path.exists(os.path.join(directory, f'{filename}.png')):
+            print(f'File {filename}.png already exists. Skipping.')
+            continue
+        fig, axes = plt.subplots(3, 3, figsize=(7.5, 7.5), dpi=300, sharey=False)
+        for ax, trace in zip(axes.flat, example['traces']):
+            plot_trft(trace['stats'], pre_ms=example['pre_ms'], post_ms=example['post_ms'],
+                      label=trace['anchor'], ax=ax, finish=False, task=trace['task'])
+        plt.suptitle(f'Subject {patient}: {candidate}', fontsize=8, y=1)
+        finish_plot(filename=filename, save_dir=directory, savefig=savefig, show=show)
+        figures.append(fig)
     return figures
 
 
